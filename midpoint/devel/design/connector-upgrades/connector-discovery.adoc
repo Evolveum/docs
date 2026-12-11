@@ -1,0 +1,219 @@
+= Connector discovery notes
+:page-nav-title: Connector discovery notes
+:page-toc: top
+
+Design notes for bug:13191[].
+Target: 4.12-M2.
+
+== Overview
+
+Connector discovery and upgrade evaluation follow this flow:
+
+. *Discovery* (every node): find local connectors, keep `ConnectorType` objects, record this node's connector inventory in its own node object.
+. *Advisory check task* (one node, daily): compute connector availability across alive nodes, optionally ask the integration catalog, evaluate every concrete resource, write `connectorAdvisory` entries, create and close cases, send one summary notification.
+. *Cases*: one case per resource and advisory. User approves (upgrade) or rejects (ignore).
+. *GUI*: resource list and details show advisories, connector page shows per node availability, cases appear in the inbox.
+
+The process is repeated whenever connector discovery occurs, keeping resource upgrade information aligned with the latest known connector availability.
+
+== Connector discovery
+
+=== Discovery triggers
+* During midPoint startup.
+* When explicitly requested by an administrator.
+* When a new connector is installed and detected.
+
+=== Discovery process
+
+Existing functionality discovers, registers, and updates connectors. Additional improvements:
+
+* Store information about the nodes where each connector was discovered.
+* Detect connectors that disappear from a successfully discovered source.
+* Determine connector availability across cluster nodes.
+* Trigger resource upgrade evaluation after discovery completes.
+
+=== Data structure
+
+=== Resource: connectorAdvisory
+
+Multi-valued operational container on concrete resources. Written by the task only, except `ignored` (see Cases). Searchable container, indexed items: `kind`, `severity`, `ignored`.
+
+[source,xml]
+----
+<connectorAdvisory>
+    <holderRef oid="..." type="ResourceType"/>   <!-- only when connectorRef is inherited -->
+    <path>connectorRef</path>              <!-- connectorRef or additionalConnector[3]/connectorRef, relative to holder -->
+    <!-- upgradeAvailable, connectorUnavailable, connectorPartiallyAvailable, catalogVersionAvailable, connectorLegacy, securityAdvisory -->
+    <kind>upgradeAvailable</kind>
+    <!-- TBD: with kind, we can maybe get rid of severity -->
+    <severity>low</severity>               <!-- low, medium, high -->
+    <current>
+        <connectorRef oid="..." type="ConnectorType"/>
+        <version>1.5.2.0</version>
+    </current>
+    <proposed>                             <!-- present only when available on all alive nodes -->
+        <connectorRef oid="..." type="ConnectorType"/>   <!-- absent for catalog source -->
+        <version>1.6.0.0</version>
+        <source>local</source>             <!-- local, catalog -->
+        <catalogItemUri>...</catalogItemUri>
+    </proposed>
+    <timestamp>...</timestamp>
+    <message>...</message>                 <!-- LocalizableMessageType, e.g. configuration compatibility -->
+    <caseRef oid="..." type="CaseType"/>
+    <ignored>false</ignored>
+</connectorAdvisory>
+----
+
+Entry identity: `holderRef` + `path` + `kind` + `proposed/version`.
+
+
+=== Node: localConnector
+
+Multi-valued operational container on `NodeType`. Written only by the node itself.
+
+[source,xml]
+----
+<localConnector>
+    <connectorRef oid="..." type="ConnectorType"/>
+    <timestamp>...</timestamp>
+</localConnector>
+----
+
+Cluster availability of a connector is computed from inventories of nodes that are up and alive.
+Remote connectors (`connectorHostRef`) are not in inventories, their host discovery flag is used.
+
+=== Connector: available
+
+Semantics change: `true` means available on at least one alive node. Recomputed by the task. Discovery sets only `true`, never `false`. Startup no longer blanks all connectors.
+
+New items filled from bundle manifest at discovery: `releaseNotesUri`, `documentationUri`. Shown as links in GUI.
+
+== Advisory check task
+
+System task, new activity `connectorAdvisoryCheck`, System task archetype, loose binding, interval 1 day, "Check now" in GUI.
+
+Run:
+
+. Load alive nodes and inventories, compute availability per connector, update `ConnectorType.available`.
+. Catalog phase, off by default (system configuration).
++
+NOTE: Implemented in next phase (SHOULD feature).
+. Iterate concrete resources: resolve effective connector references, compute advisories, write minimal deltas.
+. Reconcile cases (below).
+. Send summary to notification engine.
+
+Severity:
+
+[cols="3,1"]
+|===
+| Situation | Severity
+
+| current on all nodes, newer on all nodes | low
+| current on all nodes, newer only on some nodes | no advisory, shown on connector
+| current on some nodes | high
+| current on no node, replacement on all nodes | high
+| current on no node, no replacement | high
+| newer version in catalog only | low
+| catalog marks current legacy or unsupported | medium
+| catalog security advisory for current | high
+|===
+
+Version comparison: semantic versioning with milestone handling, not ConnId `Version` (probably too limite). Everything after semantic version should be handled as string comparison.
+
+== Cases
+
+Managed only by the task. Archetype "Connector advisory case". Context `connectorAdvisoryContext` holds a copy of the advisory. `objectRef` = resource, `targetRef` = proposed connector, or current connector when nothing is proposed. Work item outcomes: approve (upgrade), reject (ignore, comment is the reason). Advisories without proposal have one outcome, acknowledge.
+
+Rules:
+
+* New advisory, no case: create case, set `caseRef`.
+* Case context is immutable. Any detail change closes the open case as `superseded` and creates a new one.
+* Advisory disappeared: remove it, close open case as `resolved`.
+* Reject: case engine executes delta setting `ignored=true` on the advisory. GUI hides it.
+* Ignoring one version does not ignore future versions (new identity).
+* Assignee: TODO, decide later.
+* No new authorizations in M1.
+
+== Use cases
+
+[cols="4,2,1,2"]
+|===
+| Scenario | kind | severity | Case
+
+| New jar on all nodes, resources on older version | upgradeAvailable | low | per resource
+| New jar on one node only | none | | no, connector page shows partial
+| midPoint upgrade replaced built-in connector, newer present | connectorUnavailable | high | yes
+| Connector deleted, no replacement | connectorUnavailable | high | yes
+| New node without some jars, rolling upgrade | connectorPartiallyAvailable | high | yes
+| Newer version in catalog, not in home | catalogVersionAvailable | low | yes, no proposed connectorRef
+| Catalog marks current legacy or unsupported | connectorLegacy | medium | yes, acknowledge
+| Catalog security advisory | securityAdvisory | high | yes, acknowledge
+| Admin changes connectorRef while advisory exists | advisory removed | | closed as resolved
+| Remote connector on connector host | out of scope for inventory | |
+|===
+
+== GUI
+
+* Resource list: column and filter by highest non-ignored severity (indexed container items).
+* Resource details: advisories panel, link to case, release notes link.
+* Connector details: per node availability, resources with advisories proposing this connector, release notes.
+* Node details: inventory.
+* Later, connector upgrade step in some midpoint upgrade wizard.
+
+== Resource upgrade evaluation details
+
+=== Resource identification and updates
+
+* The main `connectorRef` and all `additionalConnector` references are considered.
+* Inherited references are resolved, including those defined on abstract resources.
+* Upgrade proposals are stored on concrete resources. For inherited references, `holderRef` identifies the resource where the reference is defined.
+* Existing proposals are also considered to identify obsolete entries.
+
+Calculated proposals are stored in the multi-valued operational `connectorAdvisory` container.
+
+* New proposals are created for newly available suitable alternatives.
+* Existing proposals are updated when availability or severity changes.
+* Obsolete proposals are removed when a connector alternative is no longer available or an upgrade is no longer applicable.
+* Unchanged proposals are preserved without unnecessary repository writes.
+* Each proposal can be ignored independently.
+* Concurrent updates must not overwrite user ignore decisions or unrelated upgrade proposals.
+
+== Open questions
+
+* Is evaluating all resources after each discovery sufficient, or is there a need for more selective processing?
+** No.
+* How should connector versions with non-standard formats be compared?
+** I'd propose semantic versioning, and any kind of suffix just ordering strings.
+Connid has `Version` and `VersionRange` classes, but I don't think they will work correctly with our milestone connector releases and other versioning schemes.
+* Are the mentioned discovery triggers sufficient?
+** Yes.
+* Should ignoring one proposed connector version also ignore future versions?
+** No.
+* Would it be useful to configure a global default `ignored` value?
+
+== Call 2026-11-20
+
+*Attendees*: Palo, Vilo, Tony, Vanesa
+
+Scratch notes, incorporated into design document:
+
+** Remote connectors - how they would be managed?
+*** Connector type -> connector host ref
+**** No need to check node types for connector availability (they live only on connector server)
+** Flag available (true/false) is (should) be correct for local and remote connectors. To be checked.
+*** Also check whether we support java connector server. we expect yes.
+* ConnectorType/available=true - semantic -> available at least on one cluster
+* There should be task with custom task handler to handle this proceses
+** (only one node would run this)
+* Scenarios
+** Midpoint upgrade 4.10->4.11
+*** built-in connectors changed
+* Add also info about that midpoint will be able to check connectors in integration catalog (would need download step later on).
+* Custom authorizations will be needed - to be discussed later (`#all` vs `#deplymentAll`)
+** New connector shows up in MP home or IC
+** Legacy unsupported connector -> catalog will define this -> also displayed in midpoint
+** CVE/Securitiy advisories -> from catalog -> also should be processed by our task and displayed in midpoint (or handled by cases)
+** In-app notifications -> this task would send some summary to notification engine
+* Connectors in DB?
+** Leaving this for now.
+* Everything should be handled through cases - ase should have custom new archetype (system maintenance, system administration, or something even more special)
