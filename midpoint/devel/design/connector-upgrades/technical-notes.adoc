@@ -1,0 +1,369 @@
+= Connector Discovery and Advisory Management
+
+Technical documentation — MID-13191
+
+== 1. Connector discovery
+
+=== Overview
+
+MID-13191 extends the existing connector discovery mechanism with **node-local connector inventories**, allowing midPoint to determine connector availability across a cluster.
+
+The implementation separates local discovery from cluster-wide availability evaluation.
+
+**Connector discovery flow:**
+
+Discover local connectors → Register or reuse shared connector definitions → Update the current node's inventory
+
+=== Discovery lifecycle
+
+Local connector discovery is performed independently on each node.
+
+At startup, `ProvisioningServiceImpl.postInit()` calls `ConnectorManager.discoverLocalConnectors()`.
+The manager asks the registered connector factories for locally available connectors, including ConnId connectors from JAR files and midPoint's built-in connectors.
+
+`ConnectorManager.discoverConnectorsInternal()` registers new `ConnectorType` objects or reuses existing ones through `findRepoOid()`.
+These objects are stored in the shared repository, while each node maintains its own references to the connectors it has discovered in `NodeType.localConnector`.
+Therefore, multiple nodes can reference the same `ConnectorType`. Different connector versions have separate objects.
+
+Connector discovery is also triggered when JAR files are added to or removed from monitored connector directories.
+`DirectoryScanningInfoManager` detects these changes and notifies `ConnectorManager` to repeat local discovery.
+
+When a JAR is removed, its connectors are removed from the node's inventory after successful rediscovery, but the shared `ConnectorType` objects remain in the repository.
+Modifications to already loaded connector JARs are not automatically applied and may require a restart or explicit reload.
+
+During startup, previously discovered connectors are no longer marked unavailable before discovery completes.
+The node's previous inventory is preserved until successful rediscovery, reducing temporary unavailability changes during startup.
+
+=== Node-local inventory
+
+Each node publishes its discovered connectors into the operational `NodeType.localConnector` container.
+
+An entry contains:
+
+- `connectorRef` — reference to the shared `ConnectorType`.
+- `timestamp` — time when the connector entered the node's inventory.
+
+`ConnectorManager.updateLocalConnectorInventory()` updates the current node's inventory after complete discovery.
+It preserves existing entries and their timestamps, adds newly discovered connectors with the current timestamp, and removes connectors that are no longer discovered.
+If the inventory is unchanged, no repository update is performed.
+
+=== Synchronization and failure handling
+
+`ConnectorManager` uses `localConnectorDiscoveryLock` to prevent overlapping discovery operations **on the same node** (within one JVM).
+This prevents concurrent operations from publishing conflicting node inventories.
+
+There is no distributed discovery lock, so different nodes can discover connectors simultaneously.
+If two nodes try to register the same new connector, the second node can reuse the object already created by the first node instead of failing.
+
+`ConnectorManager.discoverConnectorsInternal()` tracks whether all connector factories completed discovery successfully using `completeSnapshot`.
+Factories report incomplete discovery through `RETURN_DISCOVERY_COMPLETE`, and errors or missing results also prevent the snapshot from being considered complete.
+
+Only a complete discovery result is published to `NodeType.localConnector`. Otherwise, the previous inventory is preserved to avoid incorrectly treating connectors as removed.
+
+Connector definitions are saved individually during discovery.
+If discovery later fails, newly registered `ConnectorType` objects remain in the repository, while the node's inventory stays unchanged.
+
+=== Integration with advisory refresh
+
+After complete local discovery, `ConnectorManager` updates the current node's inventory and calls `scheduleConnectorAdvisoryRefresh()` to request an immediate execution of the shared advisory refresh task.
+Local discovery runs at startup, #after detected connector inventory changes [ TODO should task run in this case too? ]#, or when explicitly requested.
+The 60-second directory polling does not trigger discovery when nothing has changed.
+
+The advisory task also runs every 24 hours and can be triggered manually when an administrator selects **Check now** on the Resources page.
+This action runs only the advisory refresh, without rediscovering connectors.
+
+The task creates a cluster-wide availability snapshot from the latest persisted inventories of all **UP and alive** nodes.
+It does not wait for discovery to finish on every node, and there is no cluster-wide discovery-completion marker or synchronization barrier.
+Therefore, the snapshot may temporarily contain outdated information from nodes with old or empty inventories.
+
+Inventory timestamps are not checked for freshness.
+When nodes subsequently update their inventories, later advisory refresh executions recalculate connector availability using the updated information.
+
+=== Remote connectors
+
+#[ TODO maybe separate ticket is needed for this? ]#
+
+Remote connectors are discovered through `ConnectorHostType` and are associated with their remote host using `connectorHostRef`.
+
+They are not included in `NodeType.localConnector`.
+
+Their availability is maintained through the existing `ConnectorType.available` mechanism, rather than the cluster-wide node inventory.
+Remote connectors can generate unavailable-connector advisories based on their existing `ConnectorType.available` state, but they are excluded from local upgrade and downgrade proposals.
+
+After complete remote discovery, connectors no longer reported by the host are marked unavailable. Failed discovery retains the previous availability state.
+
+=== Discovery limitations and edge cases
+
+- **No cluster-wide discovery synchronization.** Each node discovers independently. The advisory refresh task uses the latest published inventories without waiting for all nodes to finish. Availability may therefore be temporarily inaccurate during startup or connector deployment.
+- **Stale inventories.** Failed or incomplete discovery preserves the previous inventory. This prevents false connector disappearance but can retain outdated availability information, even after a node restart. Inventory timestamps are not used to detect stale data.
+- **Incomplete built-in discovery.** Individual built-in connector loading failures do not necessarily mark discovery incomplete, potentially resulting in an incomplete published inventory.
+
+
+== 2. Connector availability evaluation
+
+=== Overview
+
+MID-13191 evaluates connector availability across the cluster using the node-local inventories described in section 1.
+
+**Availability evaluation flow:**
+
+Load connectors, nodes, and resources → Build availability snapshot → Calculate and persist connector availability → Evaluate resource advisories
+
+=== Advisory refresh task
+
+The system task is defined in `580-task-connector-advisory-refresh.xml`.
+
+`ConnectorAdvisoryRefreshActivityHandler` registers the activity, while `ConnectorAdvisoryRefreshActivityRun.runLocally()` executes it on a single cluster node, without distributed workers.
+
+The task loads all `ConnectorType`, `NodeType`, and `ResourceType` objects.
+It creates one availability snapshot, updates connector availability, and then processes resource advisories using the same snapshot.
+
+Failures during connector availability evaluation stop the task, but previously persisted updates remain.
+Failures during individual resource advisory evaluation are recorded without stopping the remaining resources.
+
+=== Cluster-wide availability snapshot
+
+`ConnectorAdvisoryRefreshActivityHandler.createAvailabilitySnapshot()` builds:
+
+- `connectorsByOid` — repository connectors indexed by OID.
+- `connectorNodeCounts` — number of UP and alive nodes reporting each connector.
+- `aliveNodes` — total number of relevant nodes.
+
+Nodes are selected using `TaskManager.isUpAndAlive()`, which requires operational state `UP` and a recent check-in (`lastCheckInTime`, within 30 seconds by default).
+
+The method reads `NodeType.localConnector` from each selected node and counts connector references by OID.
+
+The snapshot is created once per task execution. Changes to inventories or node states during execution are not reflected until the next refresh.
+
+=== Availability states
+
+`ConnectorAdvisoryEvaluator.determineAvailability()` calculates:
+
+* `AVAILABLE` — Connector is present on every UP/alive node.
+* `PARTIALLY_AVAILABLE` — Connector is present on some, but not all UP/alive nodes.
+* `UNAVAILABLE` — Connector is absent from all UP/alive nodes.
+* `UNKNOWN` — Availability cannot be determined, e.g. no UP/alive nodes or missing connector definition.
+
+If no UP and alive nodes are found, local connector availability remains unknown, existing `ConnectorType.available` values are preserved, and resource advisory evaluation continues.
+
+Remote connectors use their existing `ConnectorType.available` value instead of node inventories.
+
+=== Repository updates
+
+`ConnectorAdvisoryRefreshActivityHandler.updateAvailability()` persists the calculated local availability into `ConnectorType.available`:
+
+- `AVAILABLE` and `PARTIALLY_AVAILABLE` → `true`
+- `UNAVAILABLE` → `false`
+- `UNKNOWN` → unchanged
+
+The boolean therefore indicates availability on at least one relevant node, while `ConnectorAdvisoryEvaluator` retains the richer state for resource advisory evaluation.
+
+Updates are skipped when the value is unchanged. Otherwise, each connector is updated individually using a targeted repository modification.
+
+=== Limitations and edge cases
+
+- **All active nodes are considered.** Availability evaluation does not account for node groups or resource execution restrictions.
+- **Non-atomic updates.** Connector availability updates have no shared transaction, version precondition, or automatic retry.
+- **Full repository loading.** All connectors, nodes, and resources are loaded into memory, which may affect larger deployments.
+
+
+== 3. Resource connector advisories
+
+=== Overview
+
+MID-13191 stores connector advisories in the operational `ResourceType.connectorAdvisory` container. They describe connector availability problems and possible upgrades or downgrades for individual resources.
+
+**Resource advisory evaluation flow:**
+
+Resolve effective connector references → Evaluate conditions → Reconcile stored advisories → Persist changes → Reconcile cases
+
+`ConnectorAdvisoryEvaluator` calculates advisories using the availability snapshot from section 2. `ConnectorAdvisoryReconciler` maintains their persisted state.
+
+=== Resource and connector identification
+
+During a full refresh, all resources are processed. `ResourceManager.resolveConnectorReferences()` resolves effective connector references, including:
+
+- Main `connectorRef`.
+- Additional connectors identified by `additionalConnector/[ID]/connectorRef`.
+- References inherited from abstract resources.
+
+Each connector reference is evaluated independently. Advisories use the connector `path` and optional `holderRef` to identify the affected reference and its defining resource.
+
+Abstract resources are not evaluated for new advisories. If a previously concrete resource becomes abstract, its existing managed advisories are removed during the next refresh.
+
+If a resource's connector references cannot be resolved (for example, because a filter matches multiple connectors), evaluation fails for that resource, but the task continues processing other resources.
+
+=== Advisory kinds
+
+`ConnectorAdvisoryEvaluator` currently generates four advisory kinds:
+
+* `UPGRADEAVAILABLE` (LOW) — A newer compatible connector is available for upgrade.
+* `CONNECTORPARTIALLYAVAILABLE` (HIGH) — The current connector is available on only some UP/alive nodes.
+* `CONNECTORUNAVAILABLE` (HIGH) — The current connector is unavailable.
+* `DOWNGRADEAVAILABLE` (no severity) — A previous connector upgrade can be rolled back.
+
+Partial and unavailable advisories may include a proposed replacement, but they can also exist without one.
+
+Remote connectors can receive unavailable advisories, but do not participate in local upgrade or downgrade proposals.
+
+=== Replacement selection
+
+`ConnectorAdvisoryEvaluator.findNewestAvailableUpgrade()` selects the newest eligible connector using these conditions:
+
+- Same framework and connector type.
+- Both connectors are local and have versions.
+- Candidate version is higher according to Maven `ComparableVersion`.
+- Candidate is available on **every UP/alive node**.
+
+The highest eligible version is selected, with connector OID used to resolve ties. Connector bundle equality is not required.
+
+Downgrade advisories are evaluated separately using `ResourceType.connectorDowngrade` metadata recorded after a successful upgrade.
+The previous connector must be fully available, and only direct local references are supported.
+
+=== Advisory data and reconciliation
+
+`ResourceType.connectorAdvisory` stores the affected path, advisory kind and severity, current and proposed connectors, timestamp, optional `holderRef` and `caseRef`, and ignored state.
+
+`ConnectorAdvisoryReconciler.reconcile()` reloads the resource and compares calculated advisories with existing entries.
+If the resource version has changed since the initial reference resolution, connector references are resolved again.
+
+- **Create:** Add newly detected advisories with the current timestamp and `ignored=false`.
+- **Update:** Apply targeted changes while preserving the container ID, ignored state, and case reference.
+- **Remove:** Delete obsolete advisories when their reference or condition no longer applies.
+- **Unchanged:** Skip repository modifications.
+- **Unknown availability:** Preserve matching existing advisories.
+
+Advisory identity includes the holder, path, current connector OID, kind, and proposed version.
+Changing the kind or proposed version normally recreates the advisory, resetting its ignored state and case reference.
+
+For ordinary advisories, timestamps are updated when their details materially change. Downgrade advisories retain the original upgrade timestamp.
+
+Advisory changes are persisted using targeted deltas and a resource `VersionPrecondition` to avoid overwriting concurrent resource modifications.
+If the resource changes before the update is applied, the reconciler skips the update without retrying.
+
+=== Full and targeted refresh
+
+The full task evaluates all resources using one shared availability snapshot. Failures are isolated per resource.
+
+`ConnectorAdvisoryRefreshService.refreshResource()` provides targeted evaluation, primarily after advisory case completion.
+It creates a fresh availability snapshot and reconciles one resource without updating `ConnectorType.available`.
+
+Successful advisory reconciliation is followed by optional case reconciliation. Advisory persistence and case handling are separate operations.
+
+=== Limitations and edge cases
+
+- **Ignored state reset.** Changing the advisory kind or proposed version recreates the advisory and loses its previous ignored state.
+- **Missing connector definitions.** Missing connectors are treated as `UNKNOWN`, potentially preserving outdated advisories.
+
+== 4. Advisory cases and actions
+
+=== Overview
+
+MID-13191 uses `CaseType` objects to let administrators review and act on resource connector advisories.
+
+An advisory represents the current condition stored on `ResourceType`, while a case stores a snapshot of that advisory, provides an administrator work item, and records the selected action.
+
+**Advisory case flow:**
+
+Reconcile resource advisories → Create or reuse cases → Administrator action or automatic closure → Update resource if needed → Close cases → Refresh advisories if needed
+
+=== Case creation and lifecycle
+
+`ConnectorAdvisoryCaseReconciler` runs after the resource's connector advisories have been created, updated, or removed, or when no changes are needed.
+It then synchronizes the related cases with the current advisories.
+
+It processes the four supported advisory kinds: `UPGRADEAVAILABLE`, `DOWNGRADEAVAILABLE`, `CONNECTORPARTIALLYAVAILABLE`, and `CONNECTORUNAVAILABLE`.
+
+For each advisory, the reconciler searches for a matching case. Existing cases can be reused when the advisory's material details have not changed.
+Otherwise, a new case is created using `ConnectorAdvisoryCaseSupport`.
+
+Before creating a case, the reconciler generates a case OID and stores it in the advisory's `ResourceType.connectorAdvisory.caseRef`.
+If case creation is interrupted, the next refresh can use this reserved OID to create the missing case, avoiding duplicate cases.
+
+Each case stores a snapshot of the advisory and creates a work item assigned to the default administrator.
+
+When an advisory changes materially, its active case may be closed as `SUPERSEDED` or `RESOLVED`, and a replacement case created.
+Cases associated with removed advisories or deleted resources are also resolved during reconciliation.
+
+Ignored advisories do not retain active cases.
+Advisory persistence and case operations are separate repository modifications, so an advisory can exist without a corresponding case.
+
+=== Case lifecycle scenarios
+
+Advisory cases are automatically created for non-ignored advisories of supported kinds, provided they have a valid identity and connector reference.
+Partial and unavailable advisories can create informational cases even without a proposed replacement.
+
+Existing cases are reused when the advisory remains unchanged, including cases previously completed by an administrator.
+Completed cases are not reopened while the advisory remains unchanged.
+
+Active cases are automatically closed with one of two outcomes:
+
+* `RESOLVED` — The advisory condition no longer requires an active case, for example when the condition disappears, the advisory becomes ignored, or the resource becomes abstract or is deleted.
+* `SUPERSEDED` — The case is replaced because the advisory changes materially or another case becomes preferred.
+
+A change to the advisory kind normally resolves the old case and creates a new one. A change to the proposed version normally supersedes the old case.
+
+==== Practical scenarios
+#[ TODO decide for which scenarios case should exist ]#
+
+- **New connector version on all nodes:** An `UPGRADEAVAILABLE` advisory and an upgrade case are created for resources using an older compatible connector.
+- **New version on only some nodes:** No upgrade advisory is created if the current connector remains available on all nodes.
+- **Current connector on only some nodes:** A `CONNECTORPARTIALLYAVAILABLE` advisory creates a case with Upgrade or Acknowledge, depending on whether a suitable replacement exists.
+- **Current connector unavailable everywhere:** A `CONNECTORUNAVAILABLE` advisory creates a case, even without a replacement.
+- **Administrator changes the connector reference:** The previous case is resolved or superseded. A new case is created if another advisory applies.
+- **Previous connector available after upgrade:** A `DOWNGRADEAVAILABLE` advisory currently creates a downgrade case.
+- **Advisory condition disappears:** For example, a previously unavailable connector becomes available again. Its active case is automatically closed as `RESOLVED` if no other advisory condition applies.
+- **Resource becomes abstract or is deleted:** Existing active advisory cases are automatically closed as `RESOLVED`.
+- **Advisory changes:** For example, connector 2.0 was proposed, but version 3.0 becomes available. The previous case is closed as `SUPERSEDED`, and a new case is created for the updated proposal.
+
+=== Administrator actions
+
+`ConnectorAdvisoryCaseEngineExtension` handles the available work-item outcomes. The GUI exposes actions according to the advisory kind and whether an actionable replacement exists.
+
+- **Upgrade** — Available for upgrade, partial-availability, or unavailable advisories with an actionable replacement. Replaces the current connector.
+- **Downgrade** — Available for downgrade advisories with an actionable replacement. Restores the previously used connector.
+- **Ignore** — Available for advisories with an actionable replacement. Sets `connectorAdvisory.ignored=true` and closes the case. The advisory remains stored, but no new active case is created while it remains ignored.
+- **Acknowledge** — Available for partial or unavailable advisories without an actionable replacement. Closes the informational case without changing the advisory. The completed case is reused while the advisory remains unchanged and retains its case reference.
+
+Upgrade and Downgrade use the standard approval outcome. Ignore uses rejection, while Acknowledge uses a separate outcome.
+
+=== Upgrade and downgrade execution
+
+`ConnectorAdvisoryUpgradeExecutor` performs approved connector replacements.
+
+Before execution, it verifies that the advisory and case are still current, the resource still uses the expected connector, and the proposed connector remains compatible and available on every UP and alive node.
+
+The executor also performs **Test Connection** against a temporary resource configuration containing the proposed connector. Approval is rejected if the connection test fails.
+
+After successful validation, `ModelService.executeChanges()` applies the replacement with an expected resource version.
+
+The operation:
+
+- Replaces the connector reference at the affected path.
+- Clears native capabilities and caching metadata, and also clears the resource schema when replacing the main connector.
+- Updates downgrade metadata.
+- Uses resource-version checks and retries concurrent modification conflicts up to three times.
+
+After an upgrade, `ResourceType.connectorDowngrade` records the new connector, previous connector, affected path, and upgrade timestamp.
+
+A later advisory refresh can use this metadata to offer a downgrade if the previous connector is fully available.
+
+When a downgrade is executed, the previous connector is restored and the downgrade metadata is removed. No reverse downgrade metadata is created.
+
+After successful Upgrade, Downgrade, or Ignore, a targeted resource advisory refresh is performed to update the resource's advisory state.
+
+=== Synchronization and failure handling
+
+`ConnectorAdvisoryCaseReconciler` uses resource-version preconditions to prevent concurrent modifications when linking advisories to cases.
+
+Connector replacement also uses resource-version validation. If the resource changes during validation, execution is rejected or retried after revalidation.
+
+Advisory updates, case operations, and connector replacements are not performed in one shared transaction.
+
+If an approved replacement succeeds but the subsequent advisory refresh fails, the resource change and closed case remain valid. The failure is logged, and a later refresh can reconcile the outdated advisory state.
+
+=== Limitations and edge cases
+
+- **Separate operations.** Advisory persistence, case creation, and connector replacement are not transactional together, although recovery mechanisms handle several interrupted states.
+- **Availability changes.** A proposed connector's availability is checked before replacement but can change after validation.
+- **Acknowledgment state.** Acknowledgment is retained through the closed case reference rather than a separate flag on the advisory. Recreating the advisory can therefore result in a new case.
