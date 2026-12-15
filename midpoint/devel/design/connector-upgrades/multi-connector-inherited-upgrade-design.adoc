@@ -1,0 +1,71 @@
+= Multi-Connector Resources and Inherited Connector References
+
+Draft design notes for MID-13194.
+
+== Overview
+
+The existing advisory evaluation already resolves main, additional, and inherited connector references for concrete resources.
+Direct main and additional connectors can be upgraded independently, but inherited references cannot currently be upgraded.
+
+== Current implementation
+
+=== Reference identification
+
+`ResourceManager.resolveConnectorReferences()` expands a resource and returns the effective connector OID, connector item `path`, and optional `holderRef` for each connector reference.
+
+* Direct main reference: `connectorRef`.
+* Direct additional reference: `additionalConnector/[ID]/connectorRef`.
+* Inherited reference: `holderRef` identifies the resource that defines it. The path is relative to that holder, not necessarily to the concrete resource.
+
+Additional connectors are identified and merged by name during resource inheritance.
+Their container IDs may differ between resources, so an inherited connector's path cannot be used directly to modify a concrete resource.
+
+When multiple concrete resources inherit the same connector, each resource is evaluated independently and receives its own advisories and potentially its own cases.
+
+== Multi-connector resources
+
+Each effective connector (main or named additional connector) should be evaluated independently for upgrades, including inherited references.
+
+Proposed behavior:
+
+* Identify each connector by its path, name (for additional connectors), and source (direct/inherited).
+* Allow upgrading individual connectors without affecting unrelated connector references, configurations, or rollback entries.
+* Support upgrading multiple connectors in a coordinated or bulk operation.
+* Maintain independent rollback/downgrade information for each connector reference (main or additional), so restoring one connector does not affect the others.
+
+#Open question:# Should Test Connection validate the entire resource, potentially blocking an upgrade because of an unrelated connector, or should validation be limited to the selected connector?
+
+== Inherited connector upgrade strategies
+
+=== Option A — Update the defining resource
+
+Replace the connector reference on the resource identified by `holderRef`. All concrete resources that still inherit the reference may be affected.
+The affected resources must be identified before applying the upgrade.
+
+*Advantages:* Preserves centralized management and no local overrides are introduced.
+
+*Challenges:* Identify all affected concrete descendants (including multi-level inheritance), perform Test Connection for affected resources, invalidate persistent schema/capabilities as needed, and refresh their advisories and cases.
+One resource's case must not silently authorize changes to many other resources. Rollback scope must be defined.
+
+=== Option B — Override on the selected concrete resource
+
+Create or modify a local connector reference on the selected concrete resource, leaving the defining resource unchanged.
+
+*Advantages:* Affects only the selected resource, aligns more closely with existing per-resource validation and case ownership.
+
+*Challenges:* The resource no longer inherits future changes to that connector reference.
+The local container ID may differ from the inherited holder-relative path, so the correct modification path must be resolved.
+
+Rollback should remove the introduced override to restore inheritance, rather than simply replace the connector reference with the previous effective OID.
+For additional connectors, only the introduced reference or container should be removed.
+
+=== Option C — Offer both
+
+Present an explicit choice between upgrading the defining resource (affecting all inheriting resources) and creating a local override on the selected concrete resource.
+
+== Open questions
+
+. Should inherited upgrades modify the defining resource, create a local override, or offer both?
+. If the defining resource is changed, must every affected concrete resource pass Test Connection before applying the change?
+. Should local-override rollback remove the override and resume inheritance, even if the defining resource's connector has changed since the upgrade?
+. Should an unrelated failing connector (in same resource) block the selected connector's upgrade?
