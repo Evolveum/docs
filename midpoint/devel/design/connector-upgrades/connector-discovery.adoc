@@ -241,3 +241,68 @@ It would point administrator towards moving back -> since midpoint proposed such
 ** Simpler one for advisories list, generic one is not yet defined.
 We do expect that there will be some, but it's now very unclear what exactly will be there and how it will look like.
 
+=== Next meeting — Proposed changes and open decisions
+
+The following proposals and questions should be discussed before continuing implementation.
+
+==== Downgrade / rollback
+
+* Store rollback information in a separate `connectorDowngrade` container, outside `connectorAdvisory`.
+[source,xml]
+----
+<connectorDowngrade>
+	<path>c:connectorRef</path>
+        <currentConnectorRef oid="37922fe5-9019-436f-bf5b-cd076ff50237" relation="org:default" type="c:ConnectorType"></currentConnectorRef>
+        <previousConnectorRef oid="af35983e-6d22-42e6-98c6-ef7563faf45c" relation="org:default" type="c:ConnectorType"></previousConnectorRef>
+        <upgradeTimestamp>2026-12-10T11:33:21.484+01:00</upgradeTimestamp>
+</connectorDowngrade>
+----
+* Keep one rollback opportunity per connector reference (main or additional).
+* Provide a *Restore previous connector* action, potentially at the bottom of the Connector advisories page.
+* On click show the previous connector, its availability across the cluster, and confirmation before restoring.
+* Show it also when previous connector versions is not fully available but disable restoration.
+* Remove `DOWNGRADEAVAILABLE` advisories and cases.
+
+==== Case creation
+
+Proposed behavior:
+
+* *Downgrade:* No case.
+* *Newer connector version available:* Consider no case to avoid generating hundreds of cases in large deployments.
+* *Current connector partially or fully unavailable:* Create a case requiring administrator attention (acknowledge, upgrade, or ignore).
+* *Newer version available only on some nodes, current version healthy:* No advisory or case.
+
+Open question: Which situations really require administrator attention through a case, rather than only an advisory?
+
+==== Connector version selection
+
+Allow upgrading to any eligible newer connector version, not only the newest.
+
+Possible approaches:
+
+* Separate advisories for available versions.
+* One advisory with the newest version as default and a list of alternatives.
+* Dynamically resolve eligible versions when the administrator starts an upgrade.
+
+The newest version should be the default selection.
+If upgrade cases are retained, create a case only for the newest proposed version rather than for every eligible version.
+
+==== Actions without cases
+
+* Allow *Upgrade* and *Ignore* directly from the Connector advisories page.
+* These actions should work even when no case exists.
+* If a related case exists, completing the action should also resolve the case while preserving the administrator's decision.
+* Reuse these actions for individual, multi-connector, and bulk upgrades.
+
+==== Bulk upgrades
+
+Displaying individual cases is insufficient for bulk operations, including the Upgrade connector action on the Resource list page.
+
+Proposed workflow:
+
+. Select the connector reference (main or additional) and target version.
+. Find other resources with compatible connector references that can be upgraded to that version.
+. Allow selecting which resources and connector references to include, with options to filter by current connector version or choose different target versions.
+. Execute the selected upgrades, potentially through a background task to track progress and failures.
+
+Open question: Should bulk upgrades always run as a task, and how should partial failures be handled?
