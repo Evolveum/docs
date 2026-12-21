@@ -1,0 +1,356 @@
+= Connector upgrades via Integration catalog notes
+:page-nav-title: Connector upgrades via Integration catalog notes
+:page-toc: top
+
+Design notes for bug:13778[].
+Target: 4.12-M2.
+
+== Overview
+
+This task is very closely related to bug:13191[]. Please have a look at xref:./connector-discovery.adoc[Connector discovery notes]
+before you start reading these notes.
+
+This document describe only part of design focused on communication with Integration catalog (notification service).
+
+== Service
+Following a discussion at the meeting on 11 December 2026, it was decided to set up a separate service
+for notifications regarding new versions of mP or connectors.
+However, on 18 December 2026, we changed this desition and now use IC as the provider of information on connectors and midPoint versions.
+
+I would suggest two separate flows:
+
+* one for obtaining advisories for connectors
+* the other for advisories relating to the midpoint itself
+
+In this document, we will focus solely on the flows associated with connectors.
+
+We may also wish to send some statistical data (this needs to be defined in more detail).
+
+=== Communication
+==== Request
+We need to send a request specifying the mP version and also the versions of the individual connectors used in the mP.
+
+
+Example of send request:
+[source,json]
+----
+{
+  "midPointVersion": "4.12.0",
+  "connectors": [
+    {
+      "bundle": "com.evolveum.polygon.connector-csv",
+      "className": "com.evolveum.polygon.connector.csv.CsvConnector",
+      "version": "2.9"
+    },
+    {
+      "bundle": "com.evolveum.polygon.connector-ldap",
+      "className": "com.evolveum.polygon.connector.ldap.LdapConnector",
+      "version": "2.1"
+    }
+  ]
+}
+----
+
+==== Response
+
+The responses provide information on the connectors in use, along with details of security advisories
+for the relevant connector version and, of course, information on the latest available version
+to enable users to upgrade.
+
+Example of response:
+[source,json]
+----
+{
+  "checkedAt": "2026-12-15T12:30:00Z",
+  "connectors": [
+    {
+      "bundle": "com.evolveum.polygon.connector-csv",
+      "className": "com.evolveum.polygon.connector.csv.CsvConnector",
+      "installedVersions": [
+        {
+          "version": "2.9",
+          "deprecated": "false",
+          "supportStatus": "supported",
+          "supportEndDate": "2027-12-15",
+          "securityAdvisories": [
+            {
+              "identifier": "SEC-CON-20261112-01",
+              "severity": "high",
+              "fixedInVersions": ["2.10"],
+              "title" : "Critical Security Advisory – CVE-2026-1234",
+              "description": "A critical vulnerability has been identified that may allow remote attackers to execute arbitrary code. Immediate patching is recommended.",
+              "link_to_details": "link_to_details",
+              "published_at": "2026-11-12T10:30:00Z"
+            }
+          ],
+          "newestVersion": {
+            "version": "2.10",
+            "downloadUrl": "download_link",
+            "description": "_some short desc about new version_",
+            "link_to_details": "link_to_details"
+          }
+        }
+      ]
+    },
+    {
+      "bundle": "com.evolveum.polygon.connector-ldap",
+      "className": "com.evolveum.polygon.connector.ldap.LdapConnector",
+      "installedVersions": [
+        {
+          "version": "2.1",
+          "deprecated": "true",
+          "supportStatus": "unsupported",
+          "supportEndDate": "2027-10-11",
+          "securityAdvisories": [],
+          "newestVersion": {
+            "version": "3.10",
+            "downloadUrl": "download_link",
+            "description": "_some short desc about new version_",
+            "link_to_details": "link_to_details"
+          }
+        }
+      ]
+    }
+  ]
+}
+----
+
+===== 1. Root level
+[cols="1,1,3"]
+|===
+| Parameter | Type | Description
+
+| `checkedAt` | `DateTime` | Date and time when the connector check was performed. Uses the ISO 8601 format in UTC. *Required*
+| `connectors` | `Array` | List of connectors for which the service returned check results. *Required*
+|===
+
+===== 2. Connector
+[cols="1,1,3"]
+|===
+| Parameter | Type | Description
+
+| `bundle` | `String` | Bundle name that uniquely identifies the connector within the application. *Required*
+| `className` | `String` | Fully qualified name of the Java class implementing the connector. *Required*
+| `installedVersions` | `Array` | List of installed versions of the connector and their associated advisories. *Required*
+|===
+
+===== 3. InstalledVersions
+[cols="1,1,3"]
+|===
+| Parameter | Type | Description
+
+| `version` | `String` | Currently installed version of the connector in midPoint. *Required*
+| `deprecated` | `Boolean` | Mark whether the connector is deprecated (legacy).*Required*
+| `supportStatus` | `String` | The current support status of the connector version. *Required*
+| `supportEndDate` | `Date` | The date when support ends. *Optional*
+| `securityAdvisories` | `Array` | List of warnings and recommendations related to the specific connector version.
+The attribute must be present, even if it is empty. *Required*
+| `newestVersion` | `Object` | Define the latest version of the connector that is available. *Optional*
+|===
+
+===== 4. Security advisories
+[cols="1,1,3"]
+|===
+| Parameter | Type | Description
+
+| `identifier` | `String` | Unique identifier for security advisory. *Required*
+| `severity` | `String` | Severity level of the security advisory. *Required*
+| `fixedInVersions` | `String` | An array of fixed versions is available for the security advisory. *Optional*
+| `title` | `String` | The title of the security advisory. *Required*
+| `description` | `String` | Textual description of the security advisory and the reason why it was issued. *Required*
+| `link_to_details` | `String` | The link to more details of the security advisory. *Required*
+| `published_at` | `Date` | The date on which the security advisory was published. *Required*
+|===
+
+===== 5. Newest connector version
+[cols="1,1,3"]
+|===
+| Parameter | Type | Description
+
+| `version` | `String` | Newest connector version available in the integration catalog. *Required*
+| `downloadUrl` | `String` | Download link for JAR file of new connector version(`targetVersion`). Used for `catalogVersionAvailable`. *Optional*
+| `description` | `String` | Short textual description of the new version of connector. *Optional*?
+| `link_to_details` | `String` | The link to more details of the new connector version. *Required*
+|===
+
+=== Provide advisories
+
+Our IC will be a service that provides information on connectors, so security advisories will also be stored in the IC database.
+
+* We need records of newest connector version
+** the IC is, of course, already aware of this
+* We need a record of unsupported and legacy (deprecated) connectors
+** we already flag deprecated ones (at connector level)
+** we do not currently have unsupported versions for connectors implemented
+* We need a record regarding security advisories
+** this isn’t implemented yet, but it makes sense for it to be directly within the IC
+
+NOTE: Regarding advisories concerning mP:
+
+* We need new versions in the IC so that it’s easy to attach further information to them
+* As for support, we’ll have a date from which we can send notifications if a version they’re using is no longer supported
+** We can send advisories some time in advance so they can respond (we need the engineers to define the necessary lead time)
+* The final point is the security advisory, which can also be included in the integration catalog database
+
+==== Processing
+
+The service accepts mP connectors and, based on these, checks the available information it can provide
+
+* whether relating to security advisories,
+* used to determine whether it is an older version or a version that is no longer supported,
+* and, of course, identifies the latest available version.
+
+*All of this must also be taken into account in relation to the version of mP being used.*
+
+Flow:
+
+1. We store statistical data relating to the request.
+2. We search for the connector version based on the bundle, class name and version.
+3. We check whether it is legacy or unsupported.
+4. We look up security advisories for the version in use.
+5. We check whether a newer version of the connector exists for the relevant mP.
+6. We wrap everything up in a response.
+
+=== Database
+
+==== New version of connector
+As regards new versions of connectors, we already have all the necessary information in the integration catalogue table.
+
+==== Legacy connector and unsupported connector version
+As for legacy connectors, we also have a record of these in the database.
+However, we do not currently have records for unsupported versions of connectors in the database.
+I therefore propose adding a new ‘supported’ attribute, which will be a Boolean and can be configured via the GUI.
+
+==== Security advisory
+For security advisories relating to the connector version, we need to add a new table for these advisories. The table structure is shown in the table below.
+
+Table: connector_version_security_advisories
+[cols="1,1,3"]
+|===
+| Attribute | Type | Description
+
+| `id` | UUID | Internal primary key of the record.
+| `author` | int | Link to table of authors in IC.
+| `advisory_id` | VARCHAR(100) | Public, unique identifier of the advisory, e.g. SEC-CON-2026-001.
+| `title` | VARCHAR(500) | Title of the security advisory.
+| `description` | TEXT | Detailed description of the security issue.
+| `severity` | Enum | Severity level: high, medium, low. We need define it by compliance.
+| `link_to_doc` | VARCHAR(200) | External reference, to document with more details.
+| `state` | Enum | Advisory status: draft, published, withdrawn.
+| `published_at` | TIMESTAMPTZ | Date and time when the advisory was published.
+| `created_at` | TIMESTAMPTZ | Date and time when the record was created.
+| `updated_at` | TIMESTAMPTZ | Date and time when the record was last updated.
+| `withdrawn_at` | TIMESTAMPTZ | Date and time when the advisory was withdrawn.
+|===
+
+We also need a tables that links security advisories to connector/bundle versions in an n-to-n relationship.
+One for effected connector/bundle versions and one for fixed connector/bundle versions.
+
+==== Statistical data
+We also want to store statistical data relating to requests in the database.
+
+Table: midpoint_installation
+[cols="1,1,3"]
+|===
+| Attribute | Type | Description
+
+|id | UUID | Internal primary key of the record.
+| `installation_key` | UUID | Unique, persistent identifier of the MidPoint installation, generated during initial setup.
+| `first_seen_at` | TIMESTAMPTZ | Date and time when the installation was first registered.
+| `last_seen_at` | TIMESTAMPTZ | Date and time when the installation last reported its information.
+|===
+
+Table: installation_report
+[cols="1,1,3"]
+|===
+| Attribute | Type | Description
+
+|id | UUID | Internal primary key of the record.
+| `installation_id` | UUID | Reference to the MidPoint installation.
+| `midpoint_version` | VARCHAR(100) | Version of MidPoint reported by the installation.
+| `reported_at` | TIMESTAMPTZ | Date and time when the report was received by the server.
+| `continent_code` | VARCHAR(2) | Continent code derived from the request IP address, e.g. EU, NA, AS.
+| `country_code` | VARCHAR(2) | ISO 3166-1 alpha-2 country code, e.g. SK, DE, US.
+| `country_name` | VARCHAR(100) | Country name derived from the request IP address.
+| `region` | VARCHAR(100) | Approximate region or state derived from the request IP address.
+| `city` | VARCHAR(100) | Approximate city derived from the request IP address.
+| `latitude` | DECIMAL(9,6) | Approximate latitude derived from the request IP address.
+| `longitude` | DECIMAL(9,6) | Approximate longitude derived from the request IP address.
+|===
+
+Table: connector_installation
+[cols="1,1,3"]
+|===
+| Attribute | Type | Description
+
+| `id` | UUID | Internal primary key of the record.
+| `report_id` | UUID | Reference to the installation report.
+| `bundle` | VARCHAR(255) | Bundle name of the connector.
+| `class_name` | VARCHAR(500) | Fully qualified name of the connector implementation class.
+| `connector_version` | VARCHAR(100) | Installed version of the connector.
+|===
+
+This database structure stores information about registered MidPoint installations, including their MidPoint versions and installed connectors.
+Each incoming report is stored separately, allowing historical tracking and statistical analysis of version usage over time.
+
+It also stores approximate geographical information derived from the request's public IP address, such as continent, country, region, and city.
+*Please note that IP-based geolocation is approximate and may not accurately reflect the actual physical location of the MidPoint installation*,
+especially when VPNs, proxies, or corporate networks are used.
+
+== Midpoint
+We will use the following kinds in resource advisories.
+
+Responses may contain the following kinds:
+[cols="1,3"]
+|===
+| Kind | Description
+
+| `catalogVersionAvailable` | A newer version of the connector is available in the catalog.
+| `connectorLegacy` | The current connector version is marked as legacy or unsupported.
+| `securityAdvisory` | The current connector version contains a known security vulnerability.
+|===
+
+Rules that must be followed during implementation:
+
+. In mP, we must ensure that all connectors are gathered from the resources, duplicate versions are removed, and they are sent, together with the mP version, as a request to IC.
+. Once the response has been received, it must be processed and the individual advisories sorted:
+.. read the `newestVersion` and, based on this, generate an advisory with the `catalogVersionAvailable` kind
+.. review the `securityAdvisories` and generate an advisory with the `securityAdvisory` kind for each one
+.. check the `deprecated` and `supportStatus` attributes and, based on these, generate an advisory with the `connectorLegacy` kind
+. Next, it is necessary to locate the individual resources, create cases and write the ‘connectorAdvisory’ container to the relevant resource.
+. If there are `connectorLegacy` or `securityAdvisory` advisories that fall under the update advisory, they should be linked.
+We may be able to mark them as subcases for the update case.
+. We also need to ensure that existing advisories are not duplicated. However, if there is a change – for example, to the description
+– or if a new attribute is added, and the case is still open, we need to update it.
+.. If we detect a `catalogVersionAvailable` advisory and the version does not match an existing case,
+we proceed as with a local advisory: we close the original case and create a new one.
+. `connectorLegacy` and `securityAdvisory` advisories merely disseminate information, so the action is simply to take note of them.
+. If we ignore a `catalogVersionAvailable` advisory, the procedure is the same as for a local advisory. If we are going to upgrade,
+we will follow these steps:
+.. download the JAR file for the connector
+.. disable the creation of local advisories
+.. place the downloaded JAR in the mP home directory
+.. run the discovery process
+... At this state, it is important to synchronize all NODE instances so that each one has access to the JAR file (if the mP home directory is shared in any way, it is sufficient to do this on one node; however, if it is not, the actions before this step must be performed on all nodes)
+.. the steps from the local connector update can be followed now
+. Naturally, everything applies as for local advisories.
+. The configuration for connecting to the service will be found in SystemConfigurationType.
+
+=== Task
+Let’s use the same task as for the local connector advisory, but let’s also add a check on the service for advisories relating to the IC.
+In the task, we need a configuration to enable or disable the retrieval of information from the IC.
+
+=== Case
+As regards the case, we will use the implementation that is also used for local connector advisories. However,
+we need to add a note regarding upgrading the connector via IC. Of course, for `connectorLegacy` and `securityAdvisory`,
+we need a different description for this case.
+
+== Open questions
+
+* We’ve agreed on a separate service, but what about the links to the JAR file connector – shouldn’t those probably point to the IC?
+Since we won’t be supporting marketing notifications, I’d prefer it if other matters – such as notifications regarding connectors
+and mP versions – were all provided via the REST API on the IC.
+** 17 December 2026 -> We use IC for providing information about connectors and midPoint versions.
+
+* If there are `connectorLegacy` or `securityAdvisory` notifications that fall under `catalogVersionAvailable` advisory,
+can we mark them as subcases of the `catalogVersionAvailable` case?

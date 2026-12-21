@@ -1,0 +1,92 @@
+= Security Advisory: Item-Level Authorization Bypass in Combined Authorizations
+:page-display-order: 30
+:page-upkeep-status: green
+
+*Date:* 17. 12. 2026
+
+*Severity:* 8.8 (High)
+
+*CVSS 3.1 Vector*: AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
+
+*Affected versions:* All midPoint versions prior to 4.8.16, 4.10.7, 4.11.2
+
+*Fixed in versions:* 4.8.16, 4.10.7, 4.11.2
+
+== Description
+
+Authorizations can limit an operation to specific items of an object, using `item` (only the listed items) or `exceptItem` (all items except the listed ones).
+When several authorizations apply to the same operation, midPoint combines their item specifications.
+In some combinations this was evaluated incorrectly, and as a result an authenticated user could modify items that the authorizations were meant to protect.
+
+There were three separate problems:
+
+* *`allow` authorizations with `exceptItem` combined with `item`.*
+If an `allow` authorization with `exceptItem` and another `allow` authorization with `item` applied to the same object and action, the exclusions could be dropped, depending on the order in which midPoint evaluated the authorizations.
+For example, one authorization allowed modifying all items on users except `credentials` and `assignment`, and another one allowed modifying `telephoneNumber` only.
+As a result of the bug, the user was then allowed to modify all items, including `credentials` and `assignment`.
+
+* *`allow` authorizations with nested `exceptItem` paths.*
+If one authorization allowed modification of all items except for a specific container and another one allowed the same modification, except for several sub-items of the same container, only one of the sub-items stayed excluded.
+For example, one authorization allowed modifying all items of users except `credentials`, and another one allowed modifying all items of users except `credentials/password` and `credentials/nonce`.
+As a result of the bug, the user was then allowed to modify `credentials/password`.
+
+* *`deny` authorizations with `item` or `exceptItem`.*
+A `deny` authorization with `item` or `exceptItem` did not apply correctly in all cases.
+
+*You are affected if:*
+
+* Your roles contain at least two `allow` authorizations that apply to the same object and action, where one uses `exceptItem` and the other one uses `item` or `exceptItem`, or
+* Your roles contain `deny` authorizations that use `item` or `exceptItem`.
+
+The authorizations do not need to be in the same role.
+Item constraints are merged across all roles of the user.
+
+*You are not affected if:*
+
+* Your authorizations do not use `item` or `exceptItem`, and
+* You use item constraints only in `allow` authorizations, and none of them uses `exceptItem`.
+Several `allow` authorizations with `item` are combined correctly.
+
+The default roles shipped with midPoint are not affected.
+
+== Severity and Impact
+
+This is High Severity Issue.
+
+The attacker needs to be an authenticated user who already has some authorization to modify the specific object, e.g. a self-service authorization to modify their own user.
+Depending on the configuration, the user may modify items of that object they should not be able to modify.
+In particular, if the `assignment` item becomes modifiable, the user can assign any role to themselves, including the Superuser role, because the authorization to modify the `assignment` item allows assigning any role without the `#assign` authorization.
+In the worst case this leads to full administrator access to midPoint.
+
+== Mitigation
+
+Users of affected midPoint versions are advised to upgrade to the latest maintenance releases: 4.8.16, 4.10.7, or 4.11.2.
+
+*If immediate upgrade is not possible:*
+
+1. **Review roles with item constraints** - find actions where more than one `allow` authorization with `item` or `exceptItem` applies to the same object type and action. Where possible, merge them into a single authorization.
+2. **Do not rely on `deny` authorizations with item constraints** - restrict access by not allowing the items instead, e.g. use an `allow` authorization with `exceptItem`. This is the recommended approach in general, see xref:/midpoint/reference/security/authorization/[Authorization].
+
+== Discussion and Explanation
+
+* *`allow` authorizations with `exceptItem` combined with `item`.*
+Merging two sets of `exceptItem` paths is an intersection: an item stays excluded only if every authorization excludes it.
+The merging code treated an `item` authorization as an `exceptItem` authorization that excludes nothing, so all existing exclusions were removed.
+This happened only when the `exceptItem` authorization was evaluated first.
+
+* *`allow` authorizations with nested `exceptItem` paths.*
+When an excluded container was narrowed by several more specific exclusions, the code kept only the last of them.
+
+* *`deny` authorizations with `item` or `exceptItem`.*
+A `deny` authorization was evaluated by looking up each listed path in the request.
+For `exceptItem`, the `deny` was skipped as soon as one excepted item was found, instead of checking whether the request contained any item that was not excepted.
+For `item`, the lookup did not match modifications of sub-items.
+After the fix, `deny` authorizations check every modified item, including sub-items and the content of modified containers.
+
+All three problems are fixed in the versions listed above.
+
+== Credit
+
+This issue was reported by Jan Mokráček (dropped exclusion in allow authorizations).
+The other two problems were then discovered internally by the Evolveum team.
+

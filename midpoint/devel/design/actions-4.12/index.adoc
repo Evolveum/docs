@@ -1,0 +1,166 @@
+= Actions (4.12)
+
+NOTE: This is a work-in-progress design page.
+Do not take this as already implemented; not even already finally decided.
+
+Our goal is to improve midPoint interface capabilities - provide useful functionality to be accessible via REST, CLI, MCP, Java, and other mechanisms.
+The umbrella work package is bug:MID-13720[].
+
+To do this, we need a new concept of "action" that can be callable via the above interfaces.
+We design this concept as part of bug:MID-13844[] (a child of bug:MID-13720[]).
+
+== What is an Action
+
+=== Definition
+
+.Definition: Action
+****
+An *action* is a named, semantically meaningful operation provided by midPoint, with a well-defined purpose, typed inputs and outputs, execution semantics, and authorization requirements, that can be invoked independently of the particular interface through which it is accessed.
+****
+
+[%autowidth]
+|===
+| Characteristic | Description
+
+| Intent-oriented
+| The caller specifies what should be accomplished, rather than how to accomplish it.
+
+| Self-contained
+| The caller does not have to orchestrate a sequence of lower-level API calls to achieve the intended result.
+
+| Interface-independent
+| The semantics are defined once, independently of REST, CLI, MCP, Java, or scripting.
+
+| Discoverable
+| The caller can determine what actions exist, what parameters they accept, and what they return.
+
+| Composable
+| An action can be used as a building block in a more complex operation.
+
+| Governed
+| Authorization, policy evaluation, auditing, and error reporting are part of its contract.
+
+| Execution-independent
+| Where reasonable, the same action can be executed directly or as background work.
+|===
+
+An action need not be atomic in the database transaction sense.
+It should, however, constitute a single meaningful operation from the caller's perspective.
+
+[NOTE]
+====
+We will need to reconcile the term with [bulk] actions.
+They will constitute just one of the channels to access these actions.
+
+Maybe we'll rename this concept.
+====
+
+=== Actions in a Context
+
+We can distinguish three layers of API:
+
+[%autowidth]
+|===
+| Level | Examples | Purpose | Status
+
+| Objects
+| `getObject`, `searchObjects`, `countObjects`, `executeChanges`
+| Low-level access to midPoint data
+| Already well defined, widely used
+
+| *Actions*
+| *`requestAccess`, `reconcileResource`, `recordCertificationDecision`*
+| *Express domain-specific intent*
+| *Currently being defined*
+
+| Processes and compositions
+| employee onboarding, application onboarding
+| Coordinate multiple operations over time
+| Will be defined later
+
+|===
+
+*We won't replace the first layer (Objects) with Actions.*
+We won't define a separate action for every conceivable modification of an object.
+An operation should earn its place in the action catalog by providing something beyond a straightforward object modification.
+Please note that an operation can be worthwhile even if its current implementation is just a small wrapper around `executeChanges`.
+The important criterion is the stability and usefulness of the semantic contract, not the number of lines of implementation.
+
+=== Categories of Actions
+
+[%autowidth]
+|===
+| Category | Meaning | Examples | Externally visible effect
+
+| Query
+| Obtain existing information
+| `searchAuditRecords`, `getServerInformation`
+| No
+
+| Analysis
+| Compute, explain, validate, or predict something
+| `explainAccess`, `previewChanges`, `validateResourceDefinition`
+| No
+
+| Command
+| Request a change or initiate processing
+| `requestAccess`, `reconcileResource`, `runReport`
+| Yes
+
+| Control
+| Influence an ongoing operation or runtime state of an element
+| `suspendTask`, `resumeTask`, `cancelCase`
+| Yes
+
+|===
+
+
+//
+//
+// It should be something that is above the executeChanges API method:
+//
+//     record certification or approval decision,
+//
+//     start, suspend, or resume a task,
+//
+//     run a report and retrieve its output,
+//
+//     upgrade a connector used by a resource,
+//
+//     ...
+//
+// Conceptually it is similar (maybe even equal) to the [bulk] actions known for a long time: https://docs.evolveum.com/midpoint/reference/support-4.11/misc/bulk/.
+//
+// The goal of this work package is to:
+//
+//     research and define the idea, including
+//
+//         boundaries: what actions we plan to implement (and what will be excluded)
+//
+//         bindings: how these actions will be callable (REST API, CLI, Java API, MCP?, expressions?, MEL?, Groovy?, ...)
+//
+//         relation to traditional [bulk] actions and other existing mechanisms in midPoint (function libraries, expressions)
+//
+//     define style for individual bindings
+//         do that for a representative sample of actions
+//
+//     define non-functional / general aspects, e.g.
+//
+//         asynchrony (#13795),
+//
+//         reference expansion (#13799),
+//
+//         expressions in parameters,
+//
+//         expressions in data (e.g. deltas to be applied - see e.g. requirement 2 in #10532),
+//
+//         resolving references by name/by OID: as standalone action or maybe even as part of input parameters resolution (#13800),
+//
+//         error handling (see e.g. #9851 even that ticket should probably be rejected),
+//
+//         ...
+//
+//     define software architecture for the implementation
+//         main principle is to separate the action logic from the interfaces
+//
+// If the actions will be the same as traditional [bulk] actions, we will modernize the API for the bulk actions.
